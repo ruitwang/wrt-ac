@@ -1,0 +1,19 @@
+#!/bin/sh
+
+if [ -x /etc/init.d/wrt-ac ]; then
+	/etc/init.d/wrt-ac enable
+	/etc/init.d/wrt-ac start
+fi
+
+if [ -f /etc/config/ttyd ] && [ -x /etc/init.d/ttyd ]; then
+	uci -q batch << 'EOF'
+set ttyd.ap_ssh='ttyd'
+set ttyd.ap_ssh.interface='@lan'
+set ttyd.ap_ssh.port='7682'
+set ttyd.ap_ssh.url_arg='1'
+set ttyd.ap_ssh.command='/usr/libexec/wrt-ac-ssh'
+commit ttyd
+EOF
+	/etc/init.d/ttyd restart 2>/dev/null || true
+fi
+exit 0

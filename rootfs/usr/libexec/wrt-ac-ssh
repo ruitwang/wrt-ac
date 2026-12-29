@@ -1,0 +1,15 @@
+#!/bin/sh
+
+IP="$1"
+if ! echo "$IP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+	echo "Invalid AP IP: $IP"
+	sleep 3
+	exit 1
+fi
+
+PW=$(uci -q get wrt_ac.global.ap_root_password)
+if [ -n "$PW" ]; then
+	DROPBEAR_PASSWORD="$PW" exec ssh -y "root@$IP"
+else
+	exec ssh -y "root@$IP"
+fi

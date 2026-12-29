@@ -1,0 +1,27 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+if (length(ARGV) > 0 && ARGV[0] == 'list') {
+	print('{"report":{}}\n');
+	exit(0);
+}
+
+if (length(ARGV) >= 2 && ARGV[0] == 'call' && ARGV[1] == 'report') {
+	let aps = [];
+	let seen = {};
+	for (let p in ['/tmp/wlc_vantage.json', '/tmp/wrt_ac_vantage.json']) {
+		if (!fs.stat(p)) continue;
+		try {
+			let obj = json(fs.readfile(p));
+			for (let a in (obj && obj.aps ? obj.aps : [])) {
+				if (!a || !a.id || seen[a.id]) continue;
+				seen[a.id] = true;
+				push(aps, a);
+			}
+		} catch (e) {}
+	}
+	print(sprintf('%J\n', { aps: aps }));
+	exit(0);
+}

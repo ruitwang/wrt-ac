@@ -1,0 +1,34 @@
+{
+	"luci-app-wrt-ac": {
+		"description": "ImmortalWrt AC Wireless Controller Management",
+		"read": {
+			"ubus": {
+				"luci.wrt-ac": [
+					"get_status"
+				]
+			},
+			"uci": [
+				"wrt_ac"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.wrt-ac": [
+					"recalc_dca",
+					"push_config",
+					"ap_action",
+					"set_ap_name",
+					"delete_ap",
+					"stage_firmware",
+					"delete_firmware",
+					"save_floorplan",
+					"delete_floorplan",
+					"save_layout"
+				]
+			},
+			"uci": [
+				"wrt_ac"
+			]
+		}
+	}
+}

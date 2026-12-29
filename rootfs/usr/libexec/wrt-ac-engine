@@ -1,0 +1,896 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+import * as uci from 'uci';
+import * as digest from 'digest';
+
+const APS_FILE = '/tmp/wrt_ac_aps.json';
+const DESIRED_FILE = '/tmp/wrt_ac_desired.json';
+const ACTIONS_FILE = '/tmp/wrt_ac_actions.json';
+const STATUS_FILE = '/tmp/wrt_ac_status.json';
+const EVENTS_FILE = '/tmp/wrt_ac_events.json';
+const VANTAGE_FILE = '/tmp/wrt_ac_vantage.json';
+const FW_DIR = '/tmp/wrt_ac_fw';
+const FP_DIR = '/etc/wrt_ac_floorplan';
+const FP_IMG = '/etc/wrt_ac_floorplan/map.img';
+const FP_LAYOUT = '/etc/wrt_ac_floorplan/layout.json';
+
+function read_json(path, def) {
+	if (!fs.stat(path)) return def;
+	try {
+		let obj = json(fs.readfile(path));
+		return obj != null ? obj : def;
+	} catch (e) {
+		return def;
+	}
+}
+
+function write_json(path, obj) {
+	fs.writefile(path, sprintf('%J', obj));
+}
+
+function log_event(events, kind, msg) {
+	unshift(events, { ts: time(), kind: kind, msg: msg });
+	if (length(events) > 30) pop(events);
+}
+
+function load_cfg() {
+	let c = uci.cursor();
+	let cfg = {
+		enabled: c.get('wrt_ac', 'global', 'enabled') || '1',
+		auto_adopt: c.get('wrt_ac', 'global', 'auto_adopt') || '1',
+		dca_mode: c.get('wrt_ac', 'global', 'dca_mode') || 'idle_only',
+		dca_interval: int(c.get('wrt_ac', 'global', 'dca_interval') || 300),
+		busy_thresh: int(c.get('wrt_ac', 'global', 'busy_thresh') || 70),
+		tpc_enabled: c.get('wrt_ac', 'global', 'tpc_enabled') || '1',
+		overlap_rssi: int(c.get('wrt_ac', 'global', 'overlap_rssi') || -55),
+		roam_enabled: c.get('wrt_ac', 'global', 'roam_enabled') || '1',
+		roam_rssi: int(c.get('wrt_ac', 'global', 'roam_rssi') || -72),
+		roam_hysteresis: int(c.get('wrt_ac', 'global', 'roam_hysteresis') || 8),
+		kick_rssi: int(c.get('wrt_ac', 'global', 'kick_rssi') || -82),
+		ieee80211r: c.get('wrt_ac', 'global', 'ieee80211r') || '1',
+		ieee80211k: c.get('wrt_ac', 'global', 'ieee80211k') || '1',
+		ieee80211v: c.get('wrt_ac', 'global', 'ieee80211v') || '1',
+		mobility_domain: c.get('wrt_ac', 'global', 'mobility_domain') || '4f57',
+		country: c.get('wrt_ac', 'global', 'country') || 'CN',
+		htmode_2g: c.get('wrt_ac', 'global', 'htmode_2g') || 'HE20',
+		htmode_5g: c.get('wrt_ac', 'global', 'htmode_5g') || 'HE80',
+		dca_auto_bw: c.get('wrt_ac', 'global', 'dca_auto_bw') || '1',
+		txpower_2g: int(c.get('wrt_ac', 'global', 'txpower_2g') || 17),
+		txpower_5g: int(c.get('wrt_ac', 'global', 'txpower_5g') || 20),
+		ap_ntp_mode: c.get('wrt_ac', 'global', 'ap_ntp_mode') || 'ac',
+		ap_ntp_server: c.get('wrt_ac', 'global', 'ap_ntp_server') || '',
+		ap_timezone: c.get('wrt_ac', 'global', 'ap_timezone') || 'Asia/Shanghai',
+		ap_root_password: c.get('wrt_ac', 'global', 'ap_root_password') || '',
+		ap_led_mode: c.get('wrt_ac', 'global', 'ap_led_mode') || 'keep',
+		ap_ssh_mode: c.get('wrt_ac', 'global', 'ap_ssh_mode') || 'keep',
+		ap_pon_mode: c.get('wrt_ac', 'global', 'ap_pon_mode') || 'keep',
+		ap_names: {},
+		ssids: []
+	};
+	c.foreach('wrt_ac', 'ap', function(a) {
+		if (a.mac && a.hostname) {
+			cfg.ap_names[lc(a.mac)] = '' + a.hostname;
+		}
+	});
+	c.foreach('wrt_ac', 'ssid', function(s) {
+		if ((s.enabled || '1') != '1' || !s.ssid) return;
+		push(cfg.ssids, {
+			id: s['.name'],
+			ssid: s.ssid,
+			encryption: s.encryption || 'psk2+ccmp',
+			key: s.key || '',
+			band: s.band || 'all',
+			vlan: s.vlan || '',
+			isolate: s.isolate || '0'
+		});
+	});
+	return cfg;
+}
+
+function rssi_weight(sig) {
+	sig = int(sig || -95);
+	if (sig >= -45) return 50.0;
+	if (sig <= -92) return 1.0;
+	return 1.0 + ((sig + 92) * 1.04);
+}
+
+function band_of_radio(r) {
+	let ch = int(r.channel || 0);
+	if (ch >= 1 && ch <= 14) return '2g';
+	if (ch >= 32) return '5g';
+	if (index(r.ifname || '', 'phy0') >= 0) return '2g';
+	return '5g';
+}
+
+function pick_best_ch2(ap, used_ap_ch2, owned_bssids) {
+	let pool = [1, 6, 11];
+	let r2 = null;
+	for (let r in (ap.radios || [])) {
+		if (band_of_radio(r) == '2g') { r2 = r; break; }
+	}
+	let scan = r2 ? (r2.scan_neighbors || []) : [];
+	let cur_ch = r2 ? int(r2.channel || 0) : 0;
+	let busy = r2 ? int(r2.busy_pct || 0) : 0;
+
+	let best_c = 1;
+	let best_cost = 999999.0;
+	for (let c in pool) {
+		let cost = 0.0;
+		for (let nb in scan) {
+			let nch = int(nb.channel || 0);
+			if (nch < 1 || nch > 14) continue;
+			let diff = nch > c ? (nch - c) : (c - nch);
+			if (diff == 0) cost += rssi_weight(nb.signal) * 1.0;
+			else if (diff <= 4) cost += rssi_weight(nb.signal) * 0.45;
+		}
+		for (let omac, och in used_ap_ch2) {
+			if (och == c) {
+				let heard_sig = -95;
+				for (let nb in scan) {
+					if (owned_bssids[nb.bssid] == omac && nb.signal > heard_sig) heard_sig = nb.signal;
+				}
+				cost += (heard_sig > -85) ? (rssi_weight(heard_sig) * 2.5) : 35.0;
+			}
+		}
+		if (c == cur_ch) cost += busy * 0.5;
+		if (cost < best_cost) {
+			best_cost = cost;
+			best_c = c;
+		}
+	}
+	return { ch: best_c, cost: best_cost };
+}
+
+function pick_best_ch5(ap, pool, used_ap_ch5, owned_bssids) {
+	let r5 = null;
+	for (let r in (ap.radios || [])) {
+		if (band_of_radio(r) == '5g') { r5 = r; break; }
+	}
+	let scan = r5 ? (r5.scan_neighbors || []) : [];
+	let cur_ch = r5 ? int(r5.channel || 0) : 0;
+	let busy = r5 ? int(r5.busy_pct || 0) : 0;
+
+	let block_of = function(ch) { return (ch >= 36 && ch <= 64) ? 1 : 2; };
+	let best_c = pool[0];
+	let best_cost = 999999.0;
+	for (let c in pool) {
+		let cost = 0.0;
+		let cb = block_of(c);
+		for (let nb in scan) {
+			let nch = int(nb.channel || 0);
+			if (nch < 32) continue;
+			if (nch == c) cost += rssi_weight(nb.signal) * 1.0;
+			else if (block_of(nch) == cb) cost += rssi_weight(nb.signal) * 0.4;
+		}
+		for (let omac, och in used_ap_ch5) {
+			if (och == c || block_of(och) == cb) {
+				let heard_sig = -95;
+				for (let nb in scan) {
+					if (owned_bssids[nb.bssid] == omac && nb.signal > heard_sig) heard_sig = nb.signal;
+				}
+				let mult = (och == c) ? 2.5 : 1.5;
+				cost += (heard_sig > -85) ? (rssi_weight(heard_sig) * mult) : (25.0 * mult);
+			}
+		}
+		if (c == cur_ch) cost += busy * 0.5;
+		if (cost < best_cost) {
+			best_cost = cost;
+			best_c = c;
+		}
+	}
+	return { ch: best_c, cost: best_cost };
+}
+
+function run_cycle(force_dca, force_push) {
+	let now = time();
+	let cfg = load_cfg();
+	let aps = read_json(APS_FILE, {});
+	let desired_all = read_json(DESIRED_FILE, {});
+	let actions_all = read_json(ACTIONS_FILE, {});
+	let events = read_json(EVENTS_FILE, []);
+
+	let ap_list = [];
+	let online_aps = [];
+	let all_clients = [];
+
+	let raw_clients = [];
+	for (let mac, ap in aps) {
+		let age = now - (ap.last_seen || 0);
+		let online = age <= 45;
+		if (ap.adopted == null) {
+			ap.adopted = (cfg.auto_adopt == '1');
+			aps[mac] = ap;
+		}
+		if (!online) continue;
+		for (let r in (ap.radios || [])) {
+			for (let cl in (r.clients || [])) {
+				if (!cl.mac) continue;
+				push(raw_clients, {
+					mac: cl.mac,
+					mac_lc: lc(cl.mac),
+					ap_mac: mac,
+					ap_name: cfg.ap_names[mac] || ap.hostname || mac,
+					ifname: r.ifname,
+					ssid: r.ssid,
+					channel: r.channel,
+					rssi: cl.signal || 0,
+					inactive: int(cl.inactive || 0),
+					rx_rate: cl.rx_rate || 0,
+					tx_rate: cl.tx_rate || 0,
+					roam_hint: ((cl.signal || 0) != 0 && (cl.signal || 0) < cfg.roam_rssi) ? '建议漫游' : '良好'
+				});
+			}
+		}
+	}
+
+	// Deduplicate clients seen on multiple APs (pick lowest inactive time, tie-break by strongest RSSI)
+	let best_client = {};
+	for (let cl in raw_clients) {
+		let cur = best_client[cl.mac_lc];
+		if (!cur || cl.inactive < cur.inactive || (cl.inactive == cur.inactive && cl.rssi > cur.rssi)) {
+			best_client[cl.mac_lc] = cl;
+		}
+	}
+	let stale_cleanups = [];
+	for (let cl in raw_clients) {
+		let best = best_client[cl.mac_lc];
+		if (best && best.ap_mac != cl.ap_mac) {
+			if (best.inactive < 15000 && cl.inactive >= 15000) {
+				push(stale_cleanups, { ap_mac: cl.ap_mac, ifname: cl.ifname, client: cl.mac });
+			}
+		}
+	}
+	for (let k, cl in best_client) {
+		push(all_clients, {
+			mac: cl.mac,
+			ap_mac: cl.ap_mac,
+			ap_name: cl.ap_name,
+			ifname: cl.ifname,
+			ssid: cl.ssid,
+			channel: cl.channel,
+			rssi: cl.rssi,
+			rx_rate: cl.rx_rate,
+			tx_rate: cl.tx_rate,
+			roam_hint: cl.roam_hint
+		});
+	}
+
+	let fdb_ports = {};
+	let fp_init = fs.popen('ubus call luci.vantage wired 2>/dev/null', 'r');
+	if (fp_init) {
+		let fout = fp_init.read('all') || '';
+		fp_init.close();
+		try {
+			let fobj = json(fout);
+			for (let f in (fobj ? (fobj.hosts || fobj.fdb || []) : [])) {
+				if (f && f.mac && f.port) fdb_ports[lc(f.mac)] = f.port;
+			}
+		} catch (e) {}
+	}
+
+	for (let mac, ap in aps) {
+		let age = now - (ap.last_seen || 0);
+		let online = age <= 45;
+		let clients_cnt = 0;
+		let radios_clean = [];
+		for (let r in (ap.radios || [])) {
+			let r_clients = [];
+			if (online) {
+				for (let cl in (r.clients || [])) {
+					let best = cl.mac ? best_client[lc(cl.mac)] : null;
+					if (!best || (best.ap_mac == mac && best.ifname == r.ifname)) {
+						push(r_clients, cl);
+					}
+				}
+			}
+			clients_cnt += length(r_clients);
+			let r_copy = {};
+			for (let rk, rv in r) r_copy[rk] = rv;
+			r_copy.clients = r_clients;
+			r_copy.clients_count = length(r_clients);
+			push(radios_clean, r_copy);
+		}
+		let up_port = (ap.uplink && ap.uplink.port) ? ap.uplink.port : (fdb_ports[mac] || '');
+		let up_speed = (ap.uplink && int(ap.uplink.speed || 0) > 0) ? int(ap.uplink.speed) : 0;
+		if (up_speed <= 0 && fdb_ports[mac]) {
+			let sp_path = '/sys/class/net/' + fdb_ports[mac] + '/speed';
+			if (fs.stat(sp_path)) {
+				let spv = int(trim(fs.readfile(sp_path) || '0'));
+				if (spv > 0) up_speed = spv;
+			}
+		}
+		let item = {
+			mac: mac,
+			hostname: cfg.ap_names[mac] || ap.hostname || mac,
+			model: ap.model || 'Fit-AP',
+			board_name: ap.board_name || '',
+			fw_ver: ap.fw_ver || '',
+			fw_desc: ap.fw_desc || '',
+			ip: ap.remote_ip || ap.lan_ip || '-',
+			uplink_port: up_port,
+			uplink_speed: up_speed,
+			uptime: ap.uptime || 0,
+			online: online,
+			adopted: !!ap.adopted,
+			last_seen: ap.last_seen || 0,
+			applied_rev: ap.applied_rev || '',
+			clients_count: clients_cnt,
+			hw_offload: ap.hw_offload || {},
+			radios: online ? radios_clean : [],
+			desired: online ? (desired_all[mac] || null) : null
+		};
+		push(ap_list, item);
+		if (online && ap.adopted) push(online_aps, item);
+	}
+	write_json(APS_FILE, aps);
+
+	if (length(stale_cleanups) > 0) {
+		for (let sc in stale_cleanups) {
+			actions_all[sc.ap_mac] = actions_all[sc.ap_mac] || [];
+			push(actions_all[sc.ap_mac], {
+				type: 'kick',
+				ifname: sc.ifname,
+				client: sc.client
+			});
+		}
+		write_json(ACTIONS_FILE, actions_all);
+	}
+
+	// 1. Interference-aware DCA & TPC calculation for online adopted APs
+	// Prioritize 2.5G+ uplink APs for 160MHz primary channel assignment
+	sort(online_aps, function(a, b) {
+		let sa = int(a.uplink_speed || 0);
+		let sb = int(b.uplink_speed || 0);
+		if (sa != sb) return sb - sa;
+		if ((a.clients_count || 0) != (b.clients_count || 0)) return (b.clients_count || 0) - (a.clients_count || 0);
+		return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0);
+	});
+	let is_160 = (cfg.htmode_5g == 'HE160' || cfg.htmode_5g == 'VHT160');
+
+	// Map all owned BSSIDs -> AP MAC and build 802.11k neighbor reports
+	let owned_bssids = {};
+	let neighbors = [];
+	for (let ap in online_aps) {
+		for (let r in ap.radios) {
+			if (!r.bssid || r.bssid == '-') continue;
+			owned_bssids[lc(r.bssid)] = ap.mac;
+			if (!r.channel) continue;
+			push(neighbors, {
+				bssid: r.bssid,
+				ssid: r.ssid,
+				channel: r.channel,
+				ap_mac: ap.mac
+			});
+		}
+	}
+
+	let used_ap_ch2 = {};
+	let used_ap_ch5 = {};
+	let primary_160_mac = null;
+	let changed_cfg = false;
+
+	for (let ap in online_aps) {
+		let cur_des = desired_all[ap.mac] || { channels: {}, txpower: {}, htmode: {} };
+		let channels = cur_des.channels || {};
+		let txpower = cur_des.txpower || {};
+
+		// Decide 5G bandwidth for this AP (downgrade secondary overlapping APs from 160MHz to 80MHz if enabled)
+		let ap_ht5 = cfg.htmode_5g;
+		if (is_160) {
+			if (!primary_160_mac) {
+				primary_160_mac = ap.mac;
+			} else if (cfg.dca_auto_bw == '1') {
+				let r5 = null;
+				for (let r in (ap.radios || [])) {
+					if (band_of_radio(r) == '5g') { r5 = r; break; }
+				}
+				let hears_primary = false;
+				for (let nb in (r5 ? (r5.scan_neighbors || []) : [])) {
+					if (owned_bssids[nb.bssid] == primary_160_mac && int(nb.signal || -95) > -75) {
+						hears_primary = true;
+						break;
+					}
+				}
+				// Even if scan missed it temporarily, multi-AP 160MHz clash avoidance downgrades secondary APs
+				if (hears_primary || length(online_aps) > 1) {
+					ap_ht5 = (cfg.htmode_5g == 'VHT160') ? 'VHT80' : 'HE80';
+				}
+			}
+		}
+
+		let ap_is_160 = (ap_ht5 == 'HE160' || ap_ht5 == 'VHT160');
+		let ch5_pool = ap_is_160 ? [36, 40, 44, 48] : (is_160 ? [149, 153, 157, 161] : [36, 40, 44, 48, 149, 153, 157, 161]);
+
+		let max_busy = 0;
+		for (let r in (ap.radios || [])) {
+			if (int(r.busy_pct || 0) > max_busy) max_busy = int(r.busy_pct || 0);
+		}
+		let invalid_160 = ap_is_160 && channels['5g'] && int(channels['5g']) >= 149;
+		let bw_changed = (cur_des.htmode && cur_des.htmode['5g'] != ap_ht5);
+		let should_recalc_dca = force_dca || invalid_160 || bw_changed || !channels['2g'] || !channels['5g'] ||
+			(cfg.dca_mode == 'idle_only' && ap.clients_count == 0 && ((now - (cur_des.dca_ts || 0)) >= cfg.dca_interval)) ||
+			(cfg.dca_mode == 'auto' && (((now - (cur_des.dca_ts || 0)) >= cfg.dca_interval) || max_busy >= cfg.busy_thresh));
+
+		if (should_recalc_dca) {
+			let res2 = pick_best_ch2(ap, used_ap_ch2, owned_bssids);
+			let res5 = pick_best_ch5(ap, ch5_pool, used_ap_ch5, owned_bssids);
+			if (channels['2g'] != res2.ch || channels['5g'] != res5.ch || bw_changed) {
+				channels['2g'] = res2.ch;
+				channels['5g'] = res5.ch;
+				let note5 = (is_160 && !ap_is_160) ? (' [' + ap_ht5 + '避让160M]') : '';
+				log_event(events, 'dca', sprintf('DCA 调频 %s: 2.4G->CH%d(分%.1f), 5G->CH%d(分%.1f)%s',
+					ap.hostname, res2.ch, res2.cost, res5.ch, res5.cost, note5));
+			}
+			cur_des.dca_ts = now;
+		}
+		used_ap_ch2[ap.mac] = int(channels['2g']);
+		used_ap_ch5[ap.mac] = int(channels['5g']);
+
+		if (cfg.tpc_enabled == '1') {
+			txpower['2g'] = cfg.txpower_2g;
+			txpower['5g'] = cfg.txpower_5g;
+			if (length(online_aps) > 1 && txpower['2g'] > 14) {
+				txpower['2g'] = 14;
+			}
+		} else {
+			txpower['2g'] = cfg.txpower_2g;
+			txpower['5g'] = cfg.txpower_5g;
+		}
+
+		let plan_obj = {
+			country: cfg.country,
+			ieee80211r: cfg.ieee80211r == '1',
+			ieee80211k: cfg.ieee80211k == '1',
+			ieee80211v: cfg.ieee80211v == '1',
+			mobility_domain: cfg.mobility_domain,
+			ssids: cfg.ssids,
+			channels: channels,
+			htmode: { '2g': cfg.htmode_2g, '5g': ap_ht5 },
+			txpower: txpower,
+			neighbors: neighbors
+		};
+		let rev = substr(digest.sha256(sprintf('%J', plan_obj)), 0, 12);
+		let sys_obj = {
+			ntp_mode: cfg.ap_ntp_mode,
+			ntp_server: cfg.ap_ntp_server,
+			timezone: cfg.ap_timezone,
+			led_mode: cfg.ap_led_mode,
+			ssh_mode: cfg.ap_ssh_mode,
+			pon_mode: cfg.ap_pon_mode
+		};
+		if (cfg.ap_names[ap.mac]) {
+			sys_obj.hostname = cfg.ap_names[ap.mac];
+		}
+		if (cfg.ap_root_password != '') {
+			sys_obj.root_password = cfg.ap_root_password;
+		}
+		let sys_rev = substr(digest.sha256(sprintf('%J', sys_obj)), 0, 12);
+		sys_obj.rev = sys_rev;
+
+		let cur_sys_rev = (cur_des.system && cur_des.system.rev) ? cur_des.system.rev : '';
+		let changed_this_ap = false;
+		if (!cur_des.rev || cur_des.rev != rev || cur_sys_rev != sys_rev || force_push) {
+			plan_obj.rev = rev;
+			plan_obj.dca_ts = cur_des.dca_ts || now;
+			plan_obj.system = sys_obj;
+			desired_all[ap.mac] = plan_obj;
+			changed_cfg = true;
+			changed_this_ap = true;
+			log_event(events, 'push', sprintf('%s到 %s (rev:%s, sys:%s)', force_push ? '下发配置' : '自动同步配置', ap.hostname, rev, sys_rev));
+		} else if (ap.applied_rev != null && ap.applied_rev != '' && ap.applied_rev != rev && (now - (cur_des.last_resync_ts || 0)) >= 30) {
+			actions_all[ap.mac] = actions_all[ap.mac] || [];
+			push(actions_all[ap.mac], { type: 'resync', ts: now });
+			write_json(ACTIONS_FILE, actions_all);
+			desired_all[ap.mac].last_resync_ts = now;
+			changed_cfg = true;
+			log_event(events, 'push', sprintf('检测到 %s 配置未同步 (%s != %s)，自动触发重同步', ap.hostname, ap.applied_rev || '无', rev));
+		}
+	}
+	if (changed_cfg) write_json(DESIRED_FILE, desired_all);
+
+	// 2. Roaming evaluation
+	if (cfg.roam_enabled == '1' && length(online_aps) >= 2) {
+		for (let cl in all_clients) {
+			if (cl.rssi == 0 || cl.rssi >= cfg.roam_rssi) continue;
+			// Find best alternative AP (simple least-loaded target when RSSI < roam_rssi)
+			let target = null;
+			for (let cand in online_aps) {
+				if (cand.mac == cl.ap_mac) continue;
+				if (!target || cand.clients_count < target.clients_count) target = cand;
+			}
+			if (target && length(target.radios) > 0) {
+				let tbssid = target.radios[0].bssid || '';
+				if (tbssid != '-' && tbssid != '') {
+					actions_all[cl.ap_mac] = actions_all[cl.ap_mac] || [];
+					push(actions_all[cl.ap_mac], {
+						type: (cl.rssi < cfg.kick_rssi) ? 'kick' : 'btm',
+						ifname: cl.ifname,
+						client: cl.mac,
+						target_bssid: tbssid
+					});
+					log_event(events, 'roam', sprintf('漫游引导 %s (%d dBm): %s -> %s',
+						cl.mac, cl.rssi, cl.ap_name, target.hostname));
+				}
+			}
+		}
+		write_json(ACTIONS_FILE, actions_all);
+	}
+
+	write_json(EVENTS_FILE, events);
+	let firmwares = [];
+	if (fs.stat(FW_DIR)) {
+		for (let fn in (fs.lsdir(FW_DIR) || [])) {
+			if (fn == '.' || fn == '..') continue;
+			let fpath = FW_DIR + '/' + fn;
+			let fst = fs.stat(fpath);
+			if (fst && fst.type == 'file') {
+				let target_hint = '';
+				let f = fs.open(fpath, 'r');
+				if (f) {
+					let hdr = f.read(4096) || '';
+					f.close();
+					let m = match(hdr, /ARM64 OpenWrt ([A-Za-z0-9._,-]+) device tree blob/);
+					if (!m) m = match(hdr, /OpenWrt ([A-Za-z0-9._,-]+) device tree blob/);
+					if (m) target_hint = m[1];
+				}
+				push(firmwares, { name: fn, size: fst.size, mtime: fst.mtime || 0, target_hint: target_hint });
+			}
+		}
+	}
+	let fp_layout = read_json(FP_LAYOUT, { width_m: 12.0, n_2g: 2.7, n_5g: 3.1, ap_pos: {}, walls: [] });
+	let fp_stat = fs.stat(FP_IMG);
+	let status = {
+		ok: true,
+		ts: now,
+		online_aps: length(online_aps),
+		total_aps: length(ap_list),
+		total_clients: length(all_clients),
+		aps: ap_list,
+		clients: all_clients,
+		firmwares: firmwares,
+		floorplan: {
+			has_image: !!(fp_stat && fp_stat.type == 'file' && fp_stat.size > 0),
+			ts: fp_stat ? (fp_stat.mtime || 0) : 0,
+			layout: fp_layout
+		},
+		events: events
+	};
+	write_json(STATUS_FILE, status);
+
+	// Export APs & clients to Vantage topology collector (/tmp/wrt_ac_vantage.json)
+	let v_aps = [];
+	for (let ap in ap_list) {
+		if (!ap.adopted) continue;
+		let mac_hex = substr(replace(lc(ap.mac), /[^a-f0-9]/g, '') + '0000000000000000', 0, 16);
+		let safe_name = replace(ap.hostname || ap.mac, /[^A-Za-z0-9._-]/g, '_');
+		let age = now - (ap.last_seen || 0);
+		let macs = [ lc(ap.mac) ];
+		let ssids = [];
+		let stations = [];
+		for (let r in (ap.radios || [])) {
+			if (r.bssid && r.bssid != '-') push(macs, lc(r.bssid));
+			push(ssids, {
+				ifname: r.ifname || 'wlan0',
+				ssid: r.ssid || '',
+				bssid: (r.bssid && r.bssid != '-') ? lc(r.bssid) : lc(ap.mac),
+				freq: int(r.frequency || 0),
+				channel: int(r.channel || 0),
+				band: band_of_radio(r)
+			});
+			for (let cl in (r.clients || [])) {
+				if (!cl.mac) continue;
+				push(stations, {
+					mac: lc(cl.mac),
+					ifname: r.ifname || 'wlan0',
+					signal: int(cl.signal || -60),
+					rxRate: int(cl.rx_rate || 0),
+					txRate: int(cl.tx_rate || 0)
+				});
+			}
+		}
+		push(v_aps, {
+			id: mac_hex,
+			name: safe_name,
+			addr: (ap.ip && ap.ip != '-') ? ap.ip : null,
+			port: fdb_ports[lc(ap.mac)] || null,
+			state: ap.online ? 'ok' : 'offline',
+			error: ap.online ? null : 'timeout',
+			age: age >= 0 ? age : 0,
+			report: {
+				name: safe_name,
+				model: ap.model || 'Fit-AP',
+				uptime: ap.uptime || 0,
+				mac: lc(ap.mac),
+				macs: macs,
+				ssids: ssids,
+				stations: stations,
+				wired: []
+			}
+		});
+	}
+	write_json(VANTAGE_FILE, { aps: v_aps });
+}
+
+function queue_ap_action() {
+	let raw = '';
+	try { raw = fs.stdin.read('all'); } catch (e) {}
+	let req = null;
+	try { req = json(raw); } catch (e) {}
+	if (!req || !req.mac || !req.action) {
+		print(sprintf('%J\n', { ok: false, error: 'missing mac or action' }));
+		return;
+	}
+	let mac = lc('' + req.mac);
+	let act = '' + req.action;
+	if (act != 'reboot' && act != 'wifi_reload' && act != 'resync' && act != 'sysupgrade') {
+		print(sprintf('%J\n', { ok: false, error: 'invalid action' }));
+		return;
+	}
+	let aps = read_json(APS_FILE, {});
+	let ap_name = (aps[mac] && aps[mac].hostname) ? aps[mac].hostname : mac;
+	let actions_all = read_json(ACTIONS_FILE, {});
+	actions_all[mac] = actions_all[mac] || [];
+	let item = { type: act, ts: time() };
+	let extra_msg = '';
+	if (act == 'sysupgrade') {
+		let fname = replace('' + (req.file || ''), /[^A-Za-z0-9._-]/g, '');
+		let fpath = FW_DIR + '/' + fname;
+		let fst = (fname != '' && fname != '.' && fname != '..') ? fs.stat(fpath) : null;
+		if (!fst || fst.type != 'file' || fst.size <= 0) {
+			print(sprintf('%J\n', { ok: false, error: 'firmware file not found' }));
+			return;
+		}
+		item.file = fname;
+		item.keep_config = (req.keep_config != false);
+		// Server-side model compatibility check
+		let ap_obj = aps[mac] || {};
+		let ap_str = lc((ap_obj.board_name || '') + ' ' + (ap_obj.model || ''));
+		ap_str = replace(ap_str, /2\.5g/g, '2p5g');
+		let hdr_target = '';
+		let fh = fs.open(fpath, 'r');
+		if (fh) {
+			let hdr = fh.read(4096) || '';
+			fh.close();
+			let mh = match(hdr, /ARM64 OpenWrt ([A-Za-z0-9._,-]+) device tree blob/);
+			if (!mh) mh = match(hdr, /OpenWrt ([A-Za-z0-9._,-]+) device tree blob/);
+			if (mh) hdr_target = lc(mh[1]);
+		}
+		let fw_str = lc(hdr_target + ' ' + fname);
+		let model_tokens = ['tyfza1', 'tyfca1', 'tyca1', 'pt1500', 'pt1570', 'f7615uv3b', 'f7615', 'f7607', 'g7615', 'sk-d847n', 'sk-847n'];
+		let ap_tok = null;
+		let fw_tok = null;
+		for (let t in model_tokens) {
+			if (index(ap_str, t) >= 0) ap_tok = t;
+			if (index(fw_str, t) >= 0) fw_tok = t;
+		}
+		if (ap_tok && fw_tok && ap_tok != fw_tok) {
+			print(sprintf('%J\n', { ok: false, error: sprintf('固件型号不匹配：AP 为 %s，固件为 %s', ap_obj.model || ap_tok, hdr_target || fw_tok) }));
+			return;
+		}
+		if (ap_tok && !fw_tok) {
+			print(sprintf('%J\n', { ok: false, error: sprintf('无法识别固件适用型号（目标 AP：%s），已禁止刷写', ap_obj.model || ap_tok) }));
+			return;
+		}
+		let p = fs.popen(sprintf("sha256sum '%s' 2>/dev/null", fpath), 'r');
+		let sout = p ? (p.read('all') || '') : '';
+		if (p) p.close();
+		let m = match(sout, /^([0-9a-fA-F]{64})/);
+		if (m) item.sha256 = lc(m[1]);
+		extra_msg = ' ' + fname;
+	}
+	push(actions_all[mac], item);
+	write_json(ACTIONS_FILE, actions_all);
+
+	let events = read_json(EVENTS_FILE, []);
+	let label_map = { reboot: '重启 AP', wifi_reload: '重载无线', resync: '强制同步配置', sysupgrade: '升级固件' };
+	log_event(events, 'ctrl', sprintf('下发控制指令 [%s%s] -> %s', label_map[act] || act, extra_msg, ap_name));
+	write_json(EVENTS_FILE, events);
+
+	let st = read_json(STATUS_FILE, null);
+	if (st) {
+		st.events = events;
+		write_json(STATUS_FILE, st);
+	}
+	print(sprintf('%J\n', { ok: true, mac: mac, action: act, ap_name: ap_name }));
+}
+
+function set_ap_name() {
+	let raw = '';
+	try { raw = fs.stdin.read('all'); } catch (e) {}
+	let req = null;
+	try { req = json(raw); } catch (e) {}
+	if (!req || !req.mac) {
+		print(sprintf('%J\n', { ok: false, error: 'missing mac' }));
+		return;
+	}
+	let mac = lc('' + req.mac);
+	let hname = replace(trim('' + (req.hostname || '')), /[^A-Za-z0-9._-]/g, '');
+	if (hname == '') {
+		print(sprintf('%J\n', { ok: false, error: 'invalid hostname (use letters, digits, - or _)' }));
+		return;
+	}
+	let sec = 'ap_' + replace(mac, /[^a-f0-9]/g, '');
+	let c = uci.cursor();
+	c.set('wrt_ac', sec, 'ap');
+	c.set('wrt_ac', sec, 'mac', mac);
+	c.set('wrt_ac', sec, 'hostname', hname);
+	c.commit('wrt_ac');
+
+	let events = read_json(EVENTS_FILE, []);
+	log_event(events, 'ctrl', sprintf('指定 AP 主机名: %s -> %s', mac, hname));
+	write_json(EVENTS_FILE, events);
+	run_cycle(false, false);
+	print(sprintf('%J\n', { ok: true, mac: mac, hostname: hname }));
+}
+
+function delete_ap() {
+	let raw = '';
+	try { raw = fs.stdin.read('all'); } catch (e) {}
+	let req = null;
+	try { req = json(raw); } catch (e) {}
+	if (!req || !req.mac) {
+		print(sprintf('%J\n', { ok: false, error: 'missing mac' }));
+		return;
+	}
+	let mac = lc('' + req.mac);
+	let aps = read_json(APS_FILE, {});
+	let ap_name = (aps[mac] && aps[mac].hostname) ? aps[mac].hostname : mac;
+	if (aps[mac]) {
+		delete aps[mac];
+		write_json(APS_FILE, aps);
+	}
+	let desired_all = read_json(DESIRED_FILE, {});
+	if (desired_all[mac]) {
+		delete desired_all[mac];
+		write_json(DESIRED_FILE, desired_all);
+	}
+	let actions_all = read_json(ACTIONS_FILE, {});
+	if (actions_all[mac]) {
+		delete actions_all[mac];
+		write_json(ACTIONS_FILE, actions_all);
+	}
+	let sec = 'ap_' + replace(mac, /[^a-f0-9]/g, '');
+	let c = uci.cursor();
+	if (c.get('wrt_ac', sec)) {
+		c.delete('wrt_ac', sec);
+		c.commit('wrt_ac');
+	}
+	let events = read_json(EVENTS_FILE, []);
+	log_event(events, 'ctrl', sprintf('删除 AP 记录: %s (%s)', ap_name, mac));
+	write_json(EVENTS_FILE, events);
+	run_cycle(false, false);
+	print(sprintf('%J\n', { ok: true, mac: mac }));
+}
+
+function stage_firmware() {
+	let raw = '';
+	try { raw = fs.stdin.read('all'); } catch (e) {}
+	let req = null;
+	try { req = json(raw); } catch (e) {}
+	let fname = replace('' + ((req && req.filename) || 'ap-firmware.itb'), /[^A-Za-z0-9._-]/g, '');
+	if (fname == '' || fname == '.' || fname == '..') fname = 'ap-firmware.itb';
+	let tmp_fw = '/tmp/firmware.bin';
+	let fst = fs.stat(tmp_fw);
+	if (!fst || fst.type != 'file' || fst.size <= 0) {
+		print(sprintf('%J\n', { ok: false, error: 'uploaded /tmp/firmware.bin missing' }));
+		return;
+	}
+	if (!fs.stat(FW_DIR)) fs.mkdir(FW_DIR);
+	let dst = FW_DIR + '/' + fname;
+	let rc = system(sprintf("mv '%s' '%s'", tmp_fw, dst));
+	if (rc != 0) {
+		print(sprintf('%J\n', { ok: false, error: 'failed to save firmware' }));
+		return;
+	}
+	run_cycle(false, false);
+	print(sprintf('%J\n', { ok: true, filename: fname, size: fst.size }));
+}
+
+function delete_firmware() {
+	let raw = '';
+	try { raw = fs.stdin.read('all'); } catch (e) {}
+	let req = null;
+	try { req = json(raw); } catch (e) {}
+	let fname = replace('' + ((req && req.filename) || ''), /[^A-Za-z0-9._-]/g, '');
+	let fpath = FW_DIR + '/' + fname;
+	if (fname != '' && fs.stat(fpath)) {
+		fs.unlink(fpath);
+	}
+	run_cycle(false, false);
+	print(sprintf('%J\n', { ok: true, filename: fname }));
+}
+
+function save_floorplan() {
+	let tmp_fw = '/tmp/firmware.bin';
+	let fst = fs.stat(tmp_fw);
+	if (!fst || fst.type != 'file' || fst.size <= 0) {
+		print(sprintf('%J\n', { ok: false, error: 'uploaded image missing' }));
+		return;
+	}
+	if (!fs.stat(FP_DIR)) fs.mkdir(FP_DIR);
+	let rc = system(sprintf("mv '%s' '%s'", tmp_fw, FP_IMG));
+	if (rc != 0) {
+		print(sprintf('%J\n', { ok: false, error: 'failed to save floorplan' }));
+		return;
+	}
+	run_cycle(false, false);
+	print(sprintf('%J\n', { ok: true, size: fst.size }));
+}
+
+function delete_floorplan() {
+	if (fs.stat(FP_IMG)) fs.unlink(FP_IMG);
+	run_cycle(false, false);
+	print(sprintf('%J\n', { ok: true }));
+}
+
+function save_layout() {
+	let raw = '';
+	try { raw = fs.stdin.read('all'); } catch (e) {}
+	let req = null;
+	try { req = json(raw); } catch (e) {}
+	let layout = null;
+	try {
+		layout = (req && type(req.layout) == 'string') ? json(req.layout) : (req ? req.layout : null);
+	} catch (e) {}
+	if (!layout || type(layout) != 'object') {
+		print(sprintf('%J\n', { ok: false, error: 'invalid layout json' }));
+		return;
+	}
+	if (!fs.stat(FP_DIR)) fs.mkdir(FP_DIR);
+	write_json(FP_LAYOUT, layout);
+	run_cycle(false, false);
+	print(sprintf('%J\n', { ok: true }));
+}
+
+let cmd = length(ARGV) > 0 ? ARGV[0] : '';
+if (cmd == '--ap-action') {
+	queue_ap_action();
+	exit(0);
+}
+if (cmd == '--set-ap-name') {
+	set_ap_name();
+	exit(0);
+}
+if (cmd == '--delete-ap') {
+	delete_ap();
+	exit(0);
+}
+if (cmd == '--stage-fw') {
+	stage_firmware();
+	exit(0);
+}
+if (cmd == '--delete-fw') {
+	delete_firmware();
+	exit(0);
+}
+if (cmd == '--save-floorplan') {
+	save_floorplan();
+	exit(0);
+}
+if (cmd == '--delete-floorplan') {
+	delete_floorplan();
+	exit(0);
+}
+if (cmd == '--save-layout') {
+	save_layout();
+	exit(0);
+}
+if (cmd == '--once') {
+	run_cycle(false, false);
+	exit(0);
+}
+if (cmd == '--recalc') {
+	run_cycle(true, true);
+	exit(0);
+}
+if (cmd == '--push') {
+	run_cycle(false, true);
+	exit(0);
+}
+
+while (true) {
+	run_cycle(false, false);
+	sleep(10000);
+}

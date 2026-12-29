@@ -1,0 +1,54 @@
+#!/bin/sh
+
+STATUS_FILE="/tmp/wrt_ac_status.json"
+ENGINE="/usr/libexec/wrt-ac-engine"
+
+case "$1" in
+	list)
+		echo '{"get_status":{},"recalc_dca":{},"push_config":{},"ap_action":{"mac":"String","action":"String","file":"String","keep_config":"Boolean"},"set_ap_name":{"mac":"String","hostname":"String"},"delete_ap":{"mac":"String"},"stage_firmware":{"filename":"String"},"delete_firmware":{"filename":"String"},"save_floorplan":{},"delete_floorplan":{},"save_layout":{"layout":"String"}}'
+		;;
+	call)
+		case "$2" in
+			get_status)
+				if [ -f "$STATUS_FILE" ]; then
+					cat "$STATUS_FILE"
+				else
+					/usr/bin/ucode "$ENGINE" --once >/dev/null 2>&1 || true
+					[ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" || echo '{"ok":false}'
+				fi
+				;;
+			recalc_dca)
+				/usr/bin/ucode "$ENGINE" --recalc >/dev/null 2>&1 || true
+				[ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" || echo '{"ok":false}'
+				;;
+			push_config)
+				/usr/bin/ucode "$ENGINE" --push >/dev/null 2>&1 || true
+				[ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" || echo '{"ok":false}'
+				;;
+			ap_action)
+				/usr/bin/ucode "$ENGINE" --ap-action
+				;;
+			set_ap_name)
+				/usr/bin/ucode "$ENGINE" --set-ap-name
+				;;
+			delete_ap)
+				/usr/bin/ucode "$ENGINE" --delete-ap
+				;;
+			stage_firmware)
+				/usr/bin/ucode "$ENGINE" --stage-fw
+				;;
+			delete_firmware)
+				/usr/bin/ucode "$ENGINE" --delete-fw
+				;;
+			save_floorplan)
+				/usr/bin/ucode "$ENGINE" --save-floorplan
+				;;
+			delete_floorplan)
+				/usr/bin/ucode "$ENGINE" --delete-floorplan
+				;;
+			save_layout)
+				/usr/bin/ucode "$ENGINE" --save-layout
+				;;
+		esac
+		;;
+esac

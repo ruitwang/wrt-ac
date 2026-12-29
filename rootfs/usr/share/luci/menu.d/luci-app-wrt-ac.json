@@ -1,0 +1,37 @@
+{
+	"admin/services/wrt_ac": {
+		"title": "无线控制器 (AC)",
+		"order": 15,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-wrt-ac" ],
+			"uci": { "wrt_ac": true }
+		}
+	},
+	"admin/services/wrt_ac/overview": {
+		"title": "AC 控制器总览",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "services/wrt-ac"
+		}
+	},
+	"admin/services/wrt_ac/settings": {
+		"title": "全局与无线配置",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "services/wrt-ac-settings"
+		}
+	},
+	"admin/services/wrt_ac/heatmap": {
+		"title": "Wi-Fi 覆盖热力图",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "services/wrt-ac-heatmap"
+		}
+	}
+}

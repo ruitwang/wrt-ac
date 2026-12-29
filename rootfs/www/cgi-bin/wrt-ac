@@ -1,0 +1,136 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+const APS_FILE = '/tmp/wrt_ac_aps.json';
+const DESIRED_FILE = '/tmp/wrt_ac_desired.json';
+const ACTIONS_FILE = '/tmp/wrt_ac_actions.json';
+const FW_DIR = '/tmp/wrt_ac_fw';
+const FP_IMG = '/etc/wrt_ac_floorplan/map.img';
+
+function read_json(path, def) {
+	if (!fs.stat(path)) return def;
+	try {
+		let obj = json(fs.readfile(path));
+		return obj != null ? obj : def;
+	} catch (e) {
+		return def;
+	}
+}
+
+function write_json(path, obj) {
+	fs.writefile(path, sprintf('%J', obj));
+}
+
+function parse_qs(qs) {
+	let out = {};
+	for (let part in split(qs || '', '&')) {
+		let kv = split(part, '=');
+		if (length(kv) >= 1 && kv[0] != '') {
+			out[kv[0]] = length(kv) >= 2 ? kv[1] : '';
+		}
+	}
+	return out;
+}
+
+let qs = parse_qs(getenv('QUERY_STRING') || '');
+let action = qs.action || 'ping';
+let method = getenv('REQUEST_METHOD') || 'GET';
+
+if (action == 'fw_download') {
+	let fname = replace(qs.file || '', /[^A-Za-z0-9._-]/g, '');
+	let fpath = FW_DIR + '/' + fname;
+	let st = (fname != '' && fname != '.' && fname != '..') ? fs.stat(fpath) : null;
+	if (!st || st.type != 'file') {
+		print("Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nnot found\n");
+		exit(0);
+	}
+	print(sprintf("Content-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", st.size));
+	let f = fs.open(fpath, 'r');
+	if (f) {
+		while (true) {
+			let chunk = f.read(65536);
+			if (!chunk || length(chunk) == 0) break;
+			fs.stdout.write(chunk);
+		}
+		f.close();
+	}
+	exit(0);
+}
+
+if (action == 'floorplan') {
+	let st = fs.stat(FP_IMG);
+	if (!st || st.type != 'file') {
+		print("Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nnot found\n");
+		exit(0);
+	}
+	let f = fs.open(FP_IMG, 'r');
+	let head = f ? (f.read(16) || '') : '';
+	let ctype = 'image/png';
+	if (substr(head, 0, 2) == '\xff\xd8') ctype = 'image/jpeg';
+	else if (substr(head, 0, 4) == 'RIFF') ctype = 'image/webp';
+	print(sprintf("Content-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-cache\r\n\r\n", ctype, st.size));
+	if (f) {
+		fs.stdout.write(head);
+		while (true) {
+			let chunk = f.read(65536);
+			if (!chunk || length(chunk) == 0) break;
+			fs.stdout.write(chunk);
+		}
+		f.close();
+	}
+	exit(0);
+}
+
+print("Content-Type: application/json\r\n\r\n");
+
+if (action == 'ping') {
+	print(sprintf('%J\n', { ok: true, service: 'wrt-ac', ts: time() }));
+	exit(0);
+}
+
+if (action == 'report' && method == 'POST') {
+	let clen = int(getenv('CONTENT_LENGTH') || 0);
+	let body = clen > 0 ? fs.stdin.read(clen) : fs.stdin.read('all');
+	let rep = null;
+	try { rep = json(body); } catch (e) {}
+	if (!rep || !rep.mac) {
+		print(sprintf('%J\n', { ok: false, error: 'invalid_payload' }));
+		exit(0);
+	}
+	let mac = lc(rep.mac);
+	let aps = read_json(APS_FILE, {});
+	rep.last_seen = time();
+	rep.remote_ip = getenv('REMOTE_ADDR') || rep.lan_ip || '';
+	if (aps[mac] && aps[mac].adopted != null) rep.adopted = aps[mac].adopted;
+	aps[mac] = rep;
+	write_json(APS_FILE, aps);
+
+	let desired_all = read_json(DESIRED_FILE, {});
+	let desired = desired_all[mac] || null;
+	let actions_all = read_json(ACTIONS_FILE, {});
+	let acts = actions_all[mac] || [];
+	if (length(acts) > 0) {
+		delete actions_all[mac];
+		write_json(ACTIONS_FILE, actions_all);
+	}
+	print(sprintf('%J\n', {
+		ok: true,
+		ts: time(),
+		desired_rev: desired ? (desired.rev || '') : '',
+		desired: desired,
+		actions: acts
+	}));
+	exit(0);
+}
+
+if (action == 'pull') {
+	let mac = lc(qs.mac || '');
+	let desired_all = read_json(DESIRED_FILE, {});
+	let desired = (mac != '' && desired_all[mac]) ? desired_all[mac] : null;
+	print(sprintf('%J\n', { ok: true, desired: desired }));
+	exit(0);
+}
+
+print(sprintf('%J\n', { ok: false, error: 'unknown_action' }));
